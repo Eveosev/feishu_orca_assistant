@@ -1,0 +1,22 @@
+{
+  "name": "feishu_orca_assistant",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Orca 原生飞书 Bot 的本机项目工具和独立完成提醒",
+  "engines": {
+    "node": ">=24.2"
+  },
+  "scripts": {
+    "start": "node src/mcp.js",
+    "test": "node --test",
+    "check": "node src/check.js",
+    "setup:notify": "node src/config.js",
+    "doctor:notify": "node src/notify.js --check",
+    "notify": "node src/notify.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7"
+  }
+}

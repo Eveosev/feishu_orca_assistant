@@ -1,0 +1,10 @@
+*
+!.gitignore
+!README.md
+!NOTICE.md
+!package.json
+!package-lock.json
+!src/
+!src/*.js
+!test/
+!test/*.test.js
