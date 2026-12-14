@@ -63,7 +63,7 @@ export function service(api, plans, policy = {}) {
       const [agents, chats] = await Promise.all([api.installed(w), api.chats(w)]);
       return { workspace: info(w), agents, ...page(chats.map(c => ({
         session: sessionKey(p.scope, w, c), title: label(c.title), agent: c.agent,
-        state: c.state, resumable: agents.includes(c.agent) && c.state === 'done',
+        state: c.state, completedAt: c.completedAt, resumable: agents.includes(c.agent) && c.state === 'done',
       })), p) };
     },
     async prepare(p) {

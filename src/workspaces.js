@@ -1,12 +1,20 @@
 import { isWorker } from './origin.js';
-import { key } from './state.js';
+import { completedTurn, completionTime, key } from './state.js';
 
 export function workspaceFromRow(row) {
+  const completions = new Map();
+  for (const agent of row.agents ?? []) {
+    const id = bareSessionId(agent.orcaSessionId);
+    if (!id) continue;
+    // An ID visible in two panes is ambiguous. Keep no text from worktree ps.
+    const unique = !completions.has(id) && !agent.parentPaneKey && completedTurn(agent);
+    completions.set(id, unique ? agent.stateStartedAt : undefined);
+  }
   return {
     id: row.worktreeId, selector: row.address?.worktree,
     repo: row.repo, name: row.displayName, branch: (row.branch ?? '').replace(/^refs\/heads\//, ''),
     main: row.isMainWorktree === true, instance: row.worktreeInstanceId,
-    workers: (row.agents ?? []).filter(isWorker).map(a => bareSessionId(a.orcaSessionId)),
+    workers: (row.agents ?? []).filter(isWorker).map(a => bareSessionId(a.orcaSessionId)), completions,
   };
 }
 
@@ -89,10 +97,15 @@ export function createWorkspaces(command) {
         .filter(row => row.kind === 'chat' && row.hostId === 'local'
           && row.worktreeId === workspace.id && row.orcaSessionId
           && !workspace.workers?.includes(bareSessionId(row.orcaSessionId)))
-        .map(row => ({
-          id: sessionId(row.orcaSessionId), title: row.title || row.agent,
-          agent: row.agent, updatedAt: row.updatedAt, state: row.state ?? 'unknown',
-        }));
+        .map(row => {
+          const id = sessionId(row.orcaSessionId);
+          const time = workspace.completions?.get(id);
+          return {
+            id, title: row.title || row.agent, agent: row.agent,
+            updatedAt: row.updatedAt, state: row.state ?? 'unknown',
+            ...(row.state === 'done' && time !== undefined ? { completedAt: completionTime(time) } : {}),
+          };
+        });
     },
 
     async installed(workspace) {

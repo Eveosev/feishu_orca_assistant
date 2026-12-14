@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { checkIdentity } from './config.js';
-import { key } from './state.js';
+import { completedTurn, completionTime, key } from './state.js';
 import { summarize } from './summary.js';
 import { isNativeTurn } from './origin.js';
 
@@ -16,7 +16,7 @@ function safeLabel(value) {
 function notice(workspace, agent, isReview, endedAt, summary) {
   const project = [...new Set([workspace.repo, workspace.displayName, workspace.branch?.replace(/^refs\/heads\//, '')]
     .map(safeLabel).filter(Boolean))].join(' · ');
-  const time = new Date(endedAt).toLocaleString('sv-SE', { hour12: false });
+  const time = completionTime(endedAt);
   return [
     isReview ? 'Orca · Review 已完成' : 'Orca · 任务已完成',
     project || '本机工作区',
@@ -52,8 +52,7 @@ export function collect(rows, previous, now, excludedWorktreeIds = new Set(), bo
       const started = submitted > 0 && submitted <= since ? submitted
         : continuing ? old.started ?? old.since
         : viaFeishu && a.state === 'done' && previous ? previous.when : since;
-      const complete = a.state === 'done' && main?.state === 'done' && main.outcome === 'success'
-        && !a.interrupted && Number.isSafeInteger(main.stateStartedAt);
+      const complete = completedTurn(a);
       // A preview can still belong to the preceding turn. Only persist its fingerprint.
       const reply = typeof a.lastAssistantMessage === 'string' ? a.lastAssistantMessage.trim() : '';
       const replyHash = reply ? key(reply) : old?.replyHash;

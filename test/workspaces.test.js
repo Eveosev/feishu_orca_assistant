@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createWorkspaces } from '../src/workspaces.js';
+import { createWorkspaces, workspaceFromRow } from '../src/workspaces.js';
+import { collect } from '../src/notifications.js';
+import { service } from '../src/service.js';
 
 const workspace = { id: 'work-1', selector: 'identity:work-1', name: 'Demo', repo: 'project', main: true, instance: undefined, workers: [], branch: 'main' };
 
@@ -23,7 +25,7 @@ test('local workspace discovery retries a truncated page, excludes remote and ar
     row, { ...row, address: null }, { ...row, hostId: 'ssh-1' }, { ...row, isArchived: true },
     { ...row, address: { ...row.address, environment: 'paired' } },
   ] });
-  assert.deepEqual(await api.list(), [workspace]);
+  assert.deepEqual(await api.list(), [{ ...workspace, completions: new Map() }]);
   assert.deepEqual(calls[1].args, ['worktree', 'ps', '--limit', '123']);
 });
 
@@ -40,6 +42,35 @@ test('chat selection rejects unrelated sessions and never exposes previews', asy
   assert.deepEqual(calls[0].args, ['agent', 'list', '--worktree', workspace.selector]);
   await assert.rejects(api.chats({ ...workspace, selector: 'active' }));
   assert.equal(calls.length, 1);
+});
+
+test('sessions exposes the actual notification time only for an unambiguous completed Chat', async () => {
+  const since = Date.UTC(2026, 0, 5, 7, 30);
+  const turn = {
+    orcaSessionId: 'orca_session_id:example', agentType: 'codex', state: 'done', stateStartedAt: since,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: since },
+    updatedAt: since + 60000, lastAssistantMessage: 'private reply',
+  };
+  const row = { worktreeId: 'work-1', address: { worktree: 'identity:demo' }, agents: [turn] };
+  const { notices } = collect([row], { when: since - 1, data: [] }, since + 1);
+  async function query(agents, state = 'done') {
+    const { api } = fixture({ agents: [{
+      kind: 'chat', hostId: 'local', worktreeId: row.worktreeId, orcaSessionId: 'example',
+      agent: 'codex', title: 'Example', state, updatedAt: turn.updatedAt,
+    }] });
+    const app = service({ ...api, list: async () => [workspaceFromRow({ ...row, agents })],
+      installed: async () => ['codex'] });
+    const scope = 'demo';
+    const { items: [{ project }] } = await app.projects({ scope });
+    const { items: [item] } = await app.sessions({ scope, project });
+    assert.doesNotMatch(JSON.stringify(item), /private|updatedAt|orca_session_id/);
+    return item.completedAt;
+  }
+  assert.equal(await query([turn]), notices[0].text.split('codex · ')[1]);
+  assert.equal(await query([turn], 'working'), undefined);
+  for (const agents of [[], [turn, turn], [{ ...turn, interrupted: true }], [{ ...turn, mainAgent: null }],
+    [{ ...turn, orcaSessionId: 'other' }], [{ ...turn, stateStartedAt: undefined }]])
+    assert.equal(await query(agents), undefined);
 });
 
 test('active worker inventory matches only its endpoint and workspace across pages', async () => {
