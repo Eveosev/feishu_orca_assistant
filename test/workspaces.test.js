@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createWorkspaces, workspaceFromRow } from '../src/workspaces.js';
+import { noticeBody } from '../src/post.js';
 import { collect } from '../src/notifications.js';
 import { service } from '../src/service.js';
 
@@ -66,11 +67,50 @@ test('sessions exposes the actual notification time only for an unambiguous comp
     assert.doesNotMatch(JSON.stringify(item), /private|updatedAt|orca_session_id/);
     return item.completedAt;
   }
-  assert.equal(await query([turn]), notices[0].text.split('codex · ')[1]);
+  const body = noticeBody(notices[0].meta, '已核对。', 'ou_demo');
+  const { title, content } = JSON.parse(body.slice('post:v1:'.length)).zh_cn;
+  assert.match(title, /任务已完成/);
+  assert.equal(await query([turn]), content.at(-1)[0].text.split('codex · ')[1]);
   assert.equal(await query([turn], 'working'), undefined);
   for (const agents of [[], [turn, turn], [{ ...turn, interrupted: true }], [{ ...turn, mainAgent: null }],
     [{ ...turn, orcaSessionId: 'other' }], [{ ...turn, stateStartedAt: undefined }]])
     assert.equal(await query(agents), undefined);
+});
+
+test('a simultaneous terminal notice cannot be quoted to resume a different Chat', async () => {
+  const since = Date.UTC(2026, 0, 5, 7, 30);
+  const turn = (id, agentType, time) => ({
+    orcaSessionId: id, agentType, state: 'done', stateStartedAt: time,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: time },
+  });
+  const chat = turn('chat', 'codex', since + 1);
+  const terminal = turn('term', 'codex', since + 400);
+  const row = { worktreeId: 'work-1', address: { worktree: 'identity:demo' }, agents: [chat] };
+  const api = createWorkspaces(async () => ({ agents: row.agents.map(a => ({
+    kind: a === chat ? 'chat' : 'terminal', hostId: 'local', worktreeId: row.worktreeId,
+    orcaSessionId: a.orcaSessionId, agent: a.agentType, state: 'done', updatedAt: since + 500,
+  })) }));
+  const app = service({ ...api, list: async () => [workspaceFromRow(row)], installed: async () => ['codex'] },
+    { prepare: () => ({ ticket: 'demo' }), claim() {} });
+  const scope = 'demo';
+  const { items: [{ project }] } = await app.projects({ scope });
+  const sessions = async () => (await app.sessions({ scope, project })).items;
+  const [{ session, completedAt }] = await sessions();
+  assert.ok(completedAt);
+  const p = { scope, project, session, agent: 'codex', task: '继续处理', quotedCompletedAt: completedAt };
+  const { ticket } = await app.prepare(p);
+  for (const pair of [[chat, terminal], [terminal, chat]]) {
+    row.agents = pair;
+    assert.equal(collect([row], { when: since, data: [] }, since + 500).notices.length, 2);
+    assert.equal((await sessions())[0].completedAt, undefined);
+    await assert.rejects(app.prepare(p));
+    await assert.rejects(app.claim({ ...p, ticket, approved: true, confirmation: 'confirmed' }));
+  }
+  for (const other of [turn('term', 'claude', since + 400), turn('term', 'codex', since + 1000)]) {
+    row.agents = [chat, other];
+    assert.equal((await sessions())[0].completedAt, completedAt);
+    assert.equal((await app.prepare(p)).mode, 'resume');
+  }
 });
 
 test('active worker inventory matches only its endpoint and workspace across pages', async () => {
@@ -93,4 +133,44 @@ test('matching read history and request receipts are mandatory', async () => {
   await assert.rejects(api.read('chat'));
   await assert.rejects(api.worker('--other'));
   await assert.rejects(api.read('chat invalid'));
+});
+
+test('quoted post and legacy text identify the same unique successful Chat for confirmed handoff', async () => {
+  const since = Date.UTC(2001, 0, 1, 5);
+  const turn = (id, time) => ({ orcaSessionId: id, agentType: 'codex', state: 'done', stateStartedAt: time,
+    mainAgent: { state: 'done', outcome: 'success', stateStartedAt: time } });
+  const row = { worktreeId: 'work-1', address: { worktree: 'identity:demo' },
+    repo: 'Sample', displayName: 'Manual', branch: 'refs/heads/docs',
+    agents: [turn('first', since - 5000), turn('second', since)] };
+  const { notices: [event] } = collect([row], { when: since - 1, data: [] }, since + 1);
+  const body = noticeBody(event.meta, '[核对](https://example.org/guide#done)\n已验证。', 'ou_demo');
+  const post = JSON.parse(body.slice('post:v1:'.length)).zh_cn;
+  const legacy = [post.title, 'Sample · Manual · docs', '摘要　已检查。', post.content.at(-1)[0].text].join('\n');
+  const messages = new Map([
+    ['om_post', { msg_type: 'post', body: { content: JSON.stringify(post) } }],
+    ['om_text', { msg_type: 'text', body: { content: JSON.stringify({ text: legacy }) } }],
+  ]);
+  const api = createWorkspaces(async () => ({ agents: row.agents.map(a => ({
+    kind: 'chat', hostId: 'local', worktreeId: row.worktreeId, orcaSessionId: a.orcaSessionId,
+    agent: 'codex', title: 'Demo', state: 'done', updatedAt: since + 10000,
+  })) }));
+  const app = service({ ...api, list: async () => [workspaceFromRow(row)], installed: async () => ['codex'] },
+    { prepare: () => ({ ticket: 'demo' }), claim() {} });
+  const scope = 'demo';
+  const { items: [{ project }] } = await app.projects({ scope });
+  const { items } = await app.sessions({ scope, project });
+  for (const reply of [{ parent_id: 'om_post' }, { parent_id: 'om_text' }]) {
+    const parent = messages.get(reply.parent_id);
+    const decoded = JSON.parse(parent.body.content);
+    const lines = parent.msg_type === 'post'
+      ? decoded.content.map(row => row.map(n => n.text).join('')) : decoded.text.split('\n').slice(1);
+    assert.equal(lines[0], 'Sample · Manual · docs');
+    const candidates = items.filter(c => c.resumable && c.agent + ' · ' + c.completedAt === lines.at(-1));
+    assert.equal(candidates.length, 1);
+    const p = { scope, project, session: candidates[0].session, agent: 'codex', task: '解释示例',
+      quotedCompletedAt: lines.at(-1).split(' · ').at(-1) };
+    const plan = await app.prepare(p);
+    const handoff = await app.claim({ ...p, ticket: plan.ticket, approved: true, confirmation: 'confirmed' });
+    assert.equal(handoff.argv[2], 'orca_session_id:second');
+  }
 });

@@ -1,41 +1,30 @@
 import { DatabaseSync } from 'node:sqlite';
 import { checkIdentity } from './config.js';
-import { completedTurn, completionTime, key } from './state.js';
-import { summarize } from './summary.js';
+import { completedTurn, key } from './state.js';
+import { noticeBody } from './post.js';
+import { sessionIndex, resolveReply } from './reply.js';
+import { bareSessionId } from './workspaces.js';
 import { isNativeTurn } from './origin.js';
 
 const tenMinutes = 600_000;
 const reviewStart = /^(?:\/review\b|\[review\]|【评审】|(?:please\s+|(?:请|麻烦)?(?:帮我)?\s*(?:做一下|做一次|进行一次|进行|做|再)?\s*)(?:代码审查|代码评审|审查|评审|审阅|(?:code[ -]?)?review\b))/iu;
 const fromFeishu = /^\[飞书任务 [a-f0-9]{24}(?: (\d{13}))?\]\s*/u;
 
-function safeLabel(value) {
-  return String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').replaceAll('<', '＜')
-    .trim().slice(0, 80).toWellFormed();
-}
-
-function notice(workspace, agent, isReview, endedAt, summary) {
-  const project = [...new Set([workspace.repo, workspace.displayName, workspace.branch?.replace(/^refs\/heads\//, '')]
-    .map(safeLabel).filter(Boolean))].join(' · ');
-  const time = completionTime(endedAt);
-  return [
-    isReview ? 'Orca · Review 已完成' : 'Orca · 任务已完成',
-    project || '本机工作区',
-    summary ? '摘要　' + summary : '未能提取本轮摘要，请在 Orca 查看。',
-    (safeLabel(agent.agentType) || 'Agent') + ' · ' + time,
-  ].join('\n');
-}
-
 // Use actual turn boundaries. updatedAt can change when a title or a preview changes.
 export function collect(rows, previous, now, excludedWorktreeIds = new Set(), boot = 0) {
   const known = new Map(previous?.data.map(item => [item.id, item]));
   const notices = [];
+  const sessions = sessionIndex(rows);
   const states = new Map();
   for (const w of rows) {
     const excluded = excludedWorktreeIds.has(w.worktreeId);
     for (const a of w.agents ?? []) {
       if (!a.orcaSessionId || a.parentPaneKey || !Number.isSafeInteger(a.stateStartedAt)) continue;
-      const id = key(a.orcaSessionId);
-      const old = known.get(id);
+      // Old snapshots and delivery tokens hashed the CLI's unnormalized ID.
+      const session = bareSessionId(a.orcaSessionId);
+      const id = key(session);
+      const prefixedId = key('orca_session_id:' + session);
+      const old = known.get(id) ?? known.get(prefixedId);
       const main = a.mainAgent;
       const since = a.stateStartedAt;
       const same = old?.state === a.state && old.since === since;
@@ -53,12 +42,15 @@ export function collect(rows, previous, now, excludedWorktreeIds = new Set(), bo
         : continuing ? old.started ?? old.since
         : viaFeishu && a.state === 'done' && previous ? previous.when : since;
       const complete = completedTurn(a);
-      // A preview can still belong to the preceding turn. Only persist its fingerprint.
+      // Keep the prior answer separate: a working or not-yet-confirmed turn can
+      // already show its final preview. Without a baseline, distrust the first one.
       const reply = typeof a.lastAssistantMessage === 'string' ? a.lastAssistantMessage.trim() : '';
       const replyHash = reply ? key(reply) : old?.replyHash;
-      states.set(id, { id, state: a.state, since, started, review, viaFeishu, native, complete, replyHash });
+      const priorHash = continuing ? old.priorHash ?? old.replyHash : old?.replyHash;
+      states.set(id, { id, state: a.state, since, started, review, viaFeishu, native, complete,
+        replyHash, priorHash: complete ? undefined : priorHash });
       // Keep observing excluded turns so removing the exclusion never replays them.
-      if (excluded || native) continue;
+      if (excluded || native || !sessions.get(session)) continue;
       // The initial scan is a baseline. A fresh done timestamp also catches short turns
       // that began and finished between scans, without replaying old sessions on reopen.
       if (!previous || !complete || (same && old.complete !== false)) continue;
@@ -67,10 +59,14 @@ export function collect(rows, previous, now, excludedWorktreeIds = new Set(), bo
       // The project bridge already replies to short Feishu submissions. Its own wait
       // expires after ten minutes, so take over notifications for longer tasks.
       if (viaFeishu && since - started < tenMinutes) continue;
-      const summary = reply && reply !== prompt && replyHash !== old?.replyHash ? summarize(reply, review) : '';
       notices.push({
-        digest: key(id, main.stateStartedAt),
-        text: notice(w, a, review, since, summary),
+        digest: key(id, main.stateStartedAt), prefixedDigest: key(prefixedId, main.stateStartedAt),
+        id: session, priorHash, inFlightHash: continuing ? old.replyHash : undefined,
+        promptHash: prompt ? key(prompt) : undefined,
+        expectedHash: reply && replyHash !== priorHash ? replyHash : undefined,
+        worktree: w.worktreeId, instance: w.worktreeInstanceId, mainAt: main.stateStartedAt,
+        meta: { repo: w.repo, displayName: w.displayName, branch: w.branch,
+          agent: a.agentType, review, endedAt: since },
       });
     }
   }
@@ -83,7 +79,8 @@ export function openNotifications(path, config) {
   const db = new DatabaseSync(path);
   const scope = key(config.appId, config.ownerId, config.profile);
   try {
-    db.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;');
+    db.exec('PRAGMA secure_delete=ON; PRAGMA journal_size_limit=0;' +
+      'PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;');
     db.exec('CREATE TABLE IF NOT EXISTS snapshot (scope TEXT PRIMARY KEY, data TEXT NOT NULL);' +
       'CREATE TABLE IF NOT EXISTS deliveries (token TEXT PRIMARY KEY, scope TEXT, body TEXT, ts INTEGER, attempts INTEGER DEFAULT 0)');
   } catch (error) {
@@ -93,6 +90,7 @@ export function openNotifications(path, config) {
   const select = db.prepare('SELECT data FROM snapshot WHERE scope=?');
   const save = db.prepare('INSERT OR REPLACE INTO snapshot VALUES (?, ?)');
   const queue = db.prepare('INSERT OR IGNORE INTO deliveries(token,scope,body,ts) VALUES(?,?,?,?)');
+  const seen = db.prepare('SELECT 1 FROM deliveries WHERE token=?');
   const pending = db.prepare('SELECT token, body, attempts FROM deliveries WHERE scope=? AND body IS NOT NULL AND attempts < 3 ORDER BY ts');
   const update = db.prepare(`UPDATE deliveries SET attempts=attempts+1,
     body=CASE WHEN ? THEN NULL ELSE body END WHERE token=?`);
@@ -115,6 +113,7 @@ export function openNotifications(path, config) {
         throw error;
       }
     },
+    seen: digest => Boolean(seen.get(key(scope, digest))),
     pending: () => pending.all(scope),
     record: (token, finished) => update.run(Number(finished), token),
     close: () => db.close(),
@@ -126,7 +125,7 @@ export async function verifyRecipient(lark, config) {
   checkIdentity(config, await lark.identity('user'), 'user');
 }
 
-export function createNotifier({ store, config, lark, workspaces, signal, now = Date.now, log = console.error }) {
+export function createNotifier({ store, config, lark, workspaces, signal, pause, now = Date.now, log = console.error }) {
   const excludedWorktreeIds = new Set(config.notifyExcludedWorktreeIds);
   let previous = store.read();
   // Across short restarts keep observed running turns, skip unseen history.
@@ -136,7 +135,15 @@ export function createNotifier({ store, config, lark, workspaces, signal, now = 
   async function scan() {
     const time = now();
     const rows = await workspaces.localRows();
-    const { snapshot, notices } = collect(rows, previous, time, excludedWorktreeIds, boot);
+    const { snapshot, notices: candidates } = collect(rows, previous, time, excludedWorktreeIds, boot);
+    const notices = [];
+    for (const candidate of candidates) {
+      if (store.seen(candidate.digest) || store.seen(candidate.prefixedDigest)) continue;
+      const result = await resolveReply(candidate, workspaces, signal, pause);
+      if (result.skip) continue;
+      notices.push({ digest: candidate.digest, text: noticeBody(candidate.meta, result.text, config.ownerId) });
+    }
+    signal?.throwIfAborted();
     if (!lastSaved && excludedWorktreeIds.size) {
       const matched = rows.filter(w => excludedWorktreeIds.has(w.worktreeId)).length;
       log('已配置 ' + excludedWorktreeIds.size + ' 个工作区 ID，当前跳过 ' + matched + ' 个工作区的完成提醒。');

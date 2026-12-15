@@ -3,7 +3,7 @@ import { createLark } from '../src/lark.js';
 import { key } from '../src/state.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { validate } from '../src/config.js';
@@ -22,86 +22,17 @@ const rows = (...agents) => [{
   repo: 'App', displayName: 'main', branch: 'refs/heads/main', agents,
 }];
 
-function finish(lastAssistantMessage, prompt = 'private-prompt') {
-  const first = collect(rows(row('working', 20, { prompt })), undefined, 100);
-  return collect(rows(row('done', 110, { prompt, lastAssistantMessage })), first.snapshot, 120);
-}
-
-test('a task notification summarizes the fix and verification without saving the answer in the snapshot', () => {
-  const done = finish('已完成。\n**已修复[会话列表](~/private-demo/app.js)的分页问题。**\n'
-    + '修改了三个文件。\n全部 56 项测试通过。\n还有详细操作说明。');
-  const { text } = done.notices[0];
-  assert.match(text, /已修复会话列表的分页问题。全部 56 项测试通过。/);
-  assert.doesNotMatch(text, /修改了三个文件|详细操作|private|\*\*|\[会话列表\]/);
-  assert.doesNotMatch(JSON.stringify(done.snapshot), /修复|分页|测试|private/);
+const message = (role, text) => ({ kind: 'message', role, text });
+const history = (id, answer, prompt = 'private-prompt') => ({
+  kind: 'chat', agent: 'codex', orcaSessionId: id, state: 'done', limited: true,
+  entries: [message('user', 'earlier prompt'), message('assistant', 'earlier answer'),
+    message('user', prompt), message('assistant', 'private progress'), { kind: 'tool', name: 'private tool' },
+    message('system', 'private state'), message('assistant', answer)],
 });
-
-test('Review highlights the highest-priority finding or the actual clean verdict', () => {
-  const report = '## Findings\n- [P2] 列表显示不完整。\n- **[P1] 重试会重复扣款。**\n- [P2] 提示不明确。';
-  const review = finish(report, '/review').notices[0].text;
-  assert.match(review, /Review 已完成/);
-  assert.match(review, /\[P1\] 重试会重复扣款。/);
-  assert.ok(review.indexOf('重复扣款') < review.indexOf('列表显示') || !review.includes('列表显示'));
-  assert.doesNotMatch(review, /通过|提示不明确/);
-  assert.match(finish('未发现阻塞问题。未运行集成测试。', '代码评审').notices[0].text,
-    /未发现阻塞问题。未运行集成测试。/);
-});
-
-test('a caveat wins over extra details and a flattened preview still reads as plain text', () => {
-  const answer = '**总结** 已更新导出功能。新版支持 CSV。单元测试通过。尚未验证生产环境。';
-  assert.match(finish(answer).notices[0].text, /已更新导出功能。尚未验证生产环境。/);
-});
-
-test('headings, boilerplate and test setup steps do not displace the result', () => {
-  const task = '已按要求完成。 **改动** 1. 支持换行选项目。2. 增加测试。 **验证** 8 个测试通过。';
-  assert.match(finish(task).notices[0].text, /支持换行选项目。8 个测试通过。/);
-  const review = 'Review 完成。未发现阻塞问题。未运行集成测试。';
-  assert.match(finish(review, '/review').notices[0].text, /未发现阻塞问题。未运行集成测试。/);
-  const english = '**Review summary** No major issues found. All tests passed.';
-  assert.match(finish(english, '/review').notices[0].text, /No major issues found. All tests passed./);
-});
-
-test('a cut-off preview does not append an unfinished second sentence or expose partial link destinations', () => {
-  const cropped = '已更新登录页。' + '详情'.repeat(87) + '。登录流程测试已完成，正在重新检查配置项。';
-  const text = finish(cropped.slice(0, 200)).notices[0].text;
-  assert.match(text, /已更新登录页。/);
-  assert.doesNotMatch(text, /正在|详情/);
-  const answer = '已发布新版本。\n在 [更新日志](~/private-demo/local/Credentials 里面';
-  assert.doesNotMatch(finish(answer).notices[0].text, /private|Credentials/);
-});
-
-test('the queued summary drops code, credentials, paths, links, control characters and mentions', () => {
-  const answer = '## 总结\n\u202e已更新**通知**。\n```js\nprivate-code\n```\n'
-    + 'token=private-token。\n<at user_id="ou_person">private-name</at>\n'
-    + '验证通过，见 [报告](https://example.org/private)。';
-  const done = finish(answer);
-  assert.match(done.notices[0].text, /已更新通知。验证通过，见 报告。/);
-  assert.doesNotMatch(JSON.stringify(done), /private|https|<at|ou_person|\u202e|```/);
-});
-
-test('the summary stays short, on one line and never cuts through a surrogate pair', () => {
-  const long = finish('优化了界面' + '🍊'.repeat(120)).notices[0].text;
-  const line = long.split('\n').find(x => x.includes('优化了界面'));
-  assert.ok(line?.endsWith('…') && Array.from(line).length <= 105);
-  assert.ok(line.isWellFormed() && !line.includes('�'));
-});
-
-test('empty, unsafe, echoed or stale replies never turn into a made-up summary or expose a prompt', () => {
-  for (const reply of [null, 42, '', 'private-answer', 'private-prompt', '```bash\nprivate-code', 'Bearer private-token',
-    'APP_API_KEY=private-key', 'CLIENT_SECRET=private-value', '访问令牌为 private-key', '密码是 private-key']) {
-    const { text } = finish(reply).notices[0];
-    assert.match(text, /在 Orca 查看/);
-    assert.doesNotMatch(text, /private|测试通过/);
-  }
-});
-
-test('when the preview starts with a list heading the first change still appears', () => {
-  const answer = '已实现以下功能：\n- 工作区列表支持分页\n- 机器人只回复你本人\n- 自动化测试全部通过。';
-  const text = finish(answer).notices[0].text;
-  assert.match(text, /工作区列表支持分页/);
-  assert.match(text, /自动化测试全部通过/);
-  assert.doesNotMatch(text, /以下功能/);
-});
+const rendered = body => {
+  const { title, content } = JSON.parse(body.slice('post:v1:'.length)).zh_cn;
+  return [title, ...content.map(p => p.map(n => n.text).join(''))].join('\n');
+};
 
 test('first scan never replays history, idle metadata updates do not notify, new short turns do', () => {
   const first = collect(rows(row('done', 10)), undefined, 100);
@@ -110,12 +41,22 @@ test('first scan never replays history, idle metadata updates do not notify, new
   assert.equal(next.notices.length, 0);
   const done = collect(rows(row('done', 130)), next.snapshot, 140);
   assert.equal(done.notices.length, 1);
-  assert.match(done.notices[0].text, /任务已完成\nApp · main\n未能提取本轮摘要，请在 Orca 查看。\ncodex/);
-  assert.doesNotMatch(JSON.stringify(done), /private-/);
+  assert.equal(done.notices[0].meta.endedAt, 130);
+  assert.doesNotMatch(JSON.stringify(done.snapshot), /private-/);
   const again = collect(rows(row('done', 130)), done.snapshot, 150);
   assert.equal(again.notices.length, 0);
   const reopen = collect(rows(row('done', 100, { orcaSessionId: 'old' })), again.snapshot, 160);
   assert.equal(reopen.notices.length, 0);
+});
+
+test('prefixed legacy snapshots and bare session IDs identify the same completion', () => {
+  const id = 'private-session';
+  const prior = { when: 115, data: [{ id: key('orca_session_id:' + id), state: 'done', since: 115, complete: true }] };
+  const done = collect(rows(row('done', 115)), prior, 115);
+  assert.equal(done.notices.length, 0);
+  const same = collect(rows(row('done', 115, { orcaSessionId: 'orca_session_id:' + id })), done.snapshot, 116);
+  assert.equal(same.notices.length, 0);
+  assert.equal(same.snapshot.data[0].id, key(id));
 });
 
 test('review intent survives completion with a missing prompt, but is not inherited by the next task', () => {
@@ -123,10 +64,9 @@ test('review intent survives completion with a missing prompt, but is not inheri
     const first = collect(rows(row('working', 10, { prompt })), undefined, 100);
     const next = collect(rows(row('done', 120, { prompt: null })), first.snapshot, 130);
     assert.equal(next.notices.length, 1);
-    assert.match(next.notices[0].text, /Review 已完成/);
-    assert.doesNotMatch(next.notices[0].text, /通过/);
+    assert.equal(next.notices[0].meta.review, true);
     const third = collect(rows(row('done', 140, { prompt: '请调整 preview 界面' })), next.snapshot, 150);
-    assert.match(third.notices[0].text, /任务已完成/);
+    assert.equal(third.notices[0].meta.review, false);
   }
 });
 
@@ -155,7 +95,7 @@ test('a long bridge turn entirely between scans still notifies, a recent short o
     return collect(rows(row('done', completed, { prompt })), snapshot, completed + 10_000);
   };
   assert.equal(results(time + 20_000).notices.length, 1);
-  assert.match(results(time + 20_000).notices[0].text, /Review 已完成/);
+  assert.equal(results(time + 20_000).notices[0].meta.review, true);
   assert.equal(results(completed - 30_000).notices.length, 0);
   assert.equal(results(null).notices.length, 1);
 });
@@ -164,7 +104,15 @@ function fixture(t, time = 100) {
   const dir = mkdtempSync(join(tmpdir(), 'notify-'));
   const file = join(dir, 'notify.sqlite');
   let store, notifier;
-  const workspaces = { async localRows() { return rows(row('working', 80)); } };
+  const reads = [];
+  const workspaces = {
+    async localRows() { return rows(row('working', 80)); },
+    async read(id) {
+      reads.push(id);
+      const a = (await workspaces.localRows()).flatMap(w => w.agents).find(a => a.orcaSessionId === id);
+      return history(id, a.lastAssistantMessage, a.prompt);
+    },
+  };
   const calls = [], queued = [];
   const lark = {
     async identity(as) { return as === 'user' ? user : bot; },
@@ -179,12 +127,12 @@ function fixture(t, time = 100) {
       commit(snapshot, notices);
       queued.push(...notices);
     };
-    notifier = createNotifier({ store, config: settings, lark, workspaces, now: () => time, log() {} });
+    notifier = createNotifier({ store, config: settings, lark, workspaces, pause: async () => {}, now: () => time, log() {} });
   }
   restart();
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   return {
-    file, lark, workspaces, calls, queued, restart, snapshot: () => store.read(),
+    file, lark, workspaces, calls, queued, reads, restart, snapshot: () => store.read(),
     async scan(at = time + 10) { time = at; await notifier.scan(); },
     complete() { workspaces.localRows = async () => rows(row('done', 115)); },
   };
@@ -221,6 +169,7 @@ test('two native Bot completions advance the saved snapshot without queuing or r
   f.restart();
   await f.scan(at('08:01:30'));
   assert.equal(f.queued.length, 0);
+  assert.deepEqual(f.reads, []);
   assert.equal(f.calls.length, 0);
   f.workspaces.localRows = async () => [botRow(row('done', at('08:01:35')))];
   await f.scan(at('08:01:40'));
@@ -243,8 +192,9 @@ test('exclusions use only the exact worktreeId and leave same-name Bots and othe
   assert.equal(f.snapshot().data.length, 3);
   assert.equal(f.queued.length, 2);
   assert.equal(f.calls.length, 2);
-  assert.match(f.calls[0][1], /Review 已完成\nBots · Assistant\n摘要　done1/);
-  assert.match(f.calls[1][1], /Review 已完成\nApp · Assistant\n摘要　done2/);
+  assert.deepEqual(f.reads, ['session-1', 'session-2']);
+  assert.match(rendered(f.calls[0][1]), /Review 已完成\nBots · Assistant\s+done1/);
+  assert.match(rendered(f.calls[1][1]), /Review 已完成\nApp · Assistant\s+done2/);
 });
 
 test('notification exclusions are optional and must be an array of non-empty IDs', () => {
@@ -272,6 +222,7 @@ test('a queued alert keeps its recipient and key across retries, exclusions and 
   await f.scan();
   assert.equal(f.calls.length, 2);
   assert.deepEqual(f.calls[0], f.calls[1]);
+  assert.deepEqual(f.reads, ['private-session']);
   assert.equal(f.calls[0][0], 'ou_owner');
   assert.match(f.calls[0][1], /已修复登录超时。/);
   assert.match(f.calls[0][2], /^[0-9a-f]{40}$/);
@@ -308,7 +259,7 @@ test('native workers, item preambles and long continuations never duplicate a Bo
   const { snapshot } = collect(make('working', 50), undefined, 100);
   const done = collect(make('done', 800000, true), snapshot, 800100);
   assert.equal(done.notices.length, 1);
-  assert.match(done.notices[0].text, /Review/);
+  assert.equal(done.notices[0].meta.review, true);
   assert.equal(done.snapshot.data.length, 4);
   const next = collect(rows(row('done', 800200, { orcaSessionId: 'chat', prompt: 'local' })), done.snapshot, 800300);
   assert.equal(next.notices.length, 1);
@@ -351,16 +302,189 @@ test('boot skips unseen downtime completions, previously observed live jobs stil
   assert.equal(notices.length, 1);
 });
 
-test('notification CLI uses only bot identity, fixed recipient, explicit dry run and stable key', async () => {
+test('only a successful eligible turn reads history, retries and queues its entire final message once', async t => {
+  const f = fixture(t);
+  const final = '答'.repeat(199) + '🍊\n\n- 第一项\n- 第二项\n**已验证。**';
+  await f.scan();
+  assert.equal(f.reads.length, 0);
+  const done = row('done', 120, { lastAssistantMessage: '答'.repeat(199) });
+  f.workspaces.localRows = async () => rows(done,
+    row('done', 120, { orcaSessionId: 'worker', supervisedWorker: true }),
+    row('done', 120, { orcaSessionId: 'failed', interrupted: true }),
+    row('done', 120, { orcaSessionId: 'native', prompt: '[feishu_orca_assistant ' + 'a'.repeat(24) + '] x' }),
+    row('done', 120, { orcaSessionId: 'child', parentPaneKey: 'parent' }));
+  let reads = 0;
+  f.workspaces.read = async id => {
+    assert.equal(id, done.orcaSessionId);
+    if (++reads === 1) throw new Error('not ready');
+    if (reads === 2) return { ...history(id, final), state: 'working' };
+    return history(id, final);
+  };
+  await f.scan(130);
+  await f.scan(140);
+  f.restart();
+  await f.scan(160);
+  assert.equal(reads, 3);
+  assert.equal(f.calls.length, 1);
+  assert.match(rendered(f.calls[0][1]), /答{199}🍊\s+• 第一项\n• 第二项\n已验证。/u);
+  assert.doesNotMatch(JSON.stringify(f.queued), /private|earlier|摘要|orca_session/);
+  assert.doesNotMatch(JSON.stringify(f.snapshot()), /答|private|earlier/);
+});
+
+test('an unverified turn falls back once, never forwards old, shortened, non-final or empty output', async t => {
+  const f = fixture(t);
+  const answer = 'candidate secret';
+  const target = row('done', 120, { lastAssistantMessage: answer });
+  await f.scan();
+  let reads = 0;
+  f.workspaces.localRows = async () => rows(target);
+  f.workspaces.read = async id => { reads++; return history(id, 'stale'); };
+  await f.scan(130);
+  await f.scan(140);
+  assert.equal(reads, 3);
+  assert.equal(f.calls.length, 1);
+  assert.match(rendered(f.calls[0][1]), /原会话查看/);
+  assert.doesNotMatch(f.calls[0][1], /candidate|stale|private|摘要/);
+});
+
+test('a final preview may appear before the turn or its success signal settles', async t => {
+  for (const early of [
+    row('working', 105, { lastAssistantMessage: 'new reply' }),
+    row('done', 115, { lastAssistantMessage: 'new reply', mainAgent: { state: 'done', stateStartedAt: 115 } }),
+  ]) {
+    const f = fixture(t);
+    f.workspaces.localRows = async () => rows(row('done', 90));
+    await f.scan(100);
+    f.workspaces.localRows = async () => rows(early);
+    await f.scan(116);
+    await f.scan(117);
+    assert.deepEqual(f.reads, []);
+    f.restart();
+    f.workspaces.localRows = async () => rows(row('done', 115, { lastAssistantMessage: 'new reply' }));
+    await f.scan(120);
+    await f.scan(130);
+    assert.equal(f.calls.length, 1);
+    assert.match(rendered(f.calls[0][1]), /new reply/);
+    assert.doesNotMatch(JSON.stringify(f.snapshot()), /new reply|private-/);
+  }
+});
+
+test('a working preview cannot make the prior completed answer look fresh', async t => {
+  const f = fixture(t);
+  f.workspaces.localRows = async () => rows(row('done', 90));
+  await f.scan(100);
+  f.workspaces.localRows = async () => rows(row('working', 105, { lastAssistantMessage: 'progress' }));
+  await f.scan(110);
+  f.complete();
+  await f.scan(120);
+  assert.equal(f.calls.length, 1);
+  assert.match(rendered(f.calls[0][1]), /原会话/);
+  assert.doesNotMatch(f.calls[0][1], /private-answer|progress/);
+});
+
+test('a preview already present on first observation has no trusted earlier baseline', async t => {
+  const f = fixture(t);
+  await f.scan();
+  f.complete();
+  await f.scan();
+  assert.equal(f.calls.length, 1);
+  assert.match(rendered(f.calls[0][1]), /原会话/);
+  assert.doesNotMatch(f.calls[0][1], /private-answer/);
+});
+
+test('an older prefixed delivery key suppresses a repeat even without a snapshot for that chat', async t => {
+  const store = openNotifications(':memory:', config);
+  t.after(() => store.close());
+  const digest = key(key('orca_session_id:private-session'), 115);
+  store.commit({ when: 110, data: [] }, [{ digest, text: 'old' }]);
+  const [sent] = store.pending();
+  store.record(sent.token, true);
+  let reads = 0;
+  const notifier = createNotifier({
+    store, config, now: () => 115, pause: async () => {},
+    workspaces: {
+      localRows: async () => rows(row('done', 115)),
+      read: async () => { reads++; },
+    },
+  });
+  await notifier.scan();
+  assert.equal(reads, 0);
+  assert.deepEqual(store.pending(), []);
+  assert.ok(store.seen(digest));
+});
+
+test('resuming during a read cannot attach the next reply, even with an identical preview', async t => {
+  const f = fixture(t);
+  await f.scan();
+  const preview = '文'.repeat(200);
+  const done = since => row('done', since, { lastAssistantMessage: preview });
+  f.workspaces.localRows = async () => rows(done(120));
+  f.workspaces.read = async id => {
+    f.workspaces.localRows = async () => rows(done(140));
+    return history(id, preview + 'new reply');
+  };
+  await f.scan(130);
+  assert.equal(f.calls.length, 1);
+  assert.match(rendered(f.calls[0][1]), /原会话/);
+  assert.doesNotMatch(f.calls[0][1], /new reply|文文/);
+});
+
+test('a second pane or a changed success/worker signal suppresses the delivery', async t => {
+  for (const change of [{ interrupted: true }, { supervisedWorker: true }, { parentPaneKey: 'parent' }]) {
+    const f = fixture(t);
+    await f.scan();
+    const done = row('done', 120, { lastAssistantMessage: 'done' });
+    f.workspaces.localRows = async () => rows(done, done);
+    await f.scan(130);
+    assert.deepEqual(f.reads, []);
+    f.workspaces.localRows = async () => rows({ ...done, stateStartedAt: 140 });
+    f.workspaces.read = async id => {
+      f.workspaces.localRows = async () => rows({ ...done, stateStartedAt: 140, ...change });
+      return history(id, 'done');
+    };
+    await f.scan(150);
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test('the raw request has one bound recipient and uuid, never puts text or the owner in argv', async () => {
   const calls = [];
-  const lark = createLark({ profile: 'test', run: async (_, args) => {
-    calls.push(args);
-    return args.includes('--dry-run') ? { dry_run: true } : { message_id: 'om_demo' };
+  const lark = createLark({ profile: 'test', run: async (_, args, { input }) => {
+    const body = JSON.parse(input);
+    calls.push({ args, body });
+    return args.includes('--dry-run')
+      ? { dry_run: true, identity: 'bot', data: { api: [{ method: 'POST', url: '/open-apis/im/v1/messages',
+        params: { receive_id_type: 'open_id' }, body }] } }
+      : { data: { message_id: 'om_demo' } };
   } });
   assert.equal(await lark.checkNotify(config.ownerId), true);
+  assert.equal(calls[0].body.msg_type, 'post');
   await lark.notify(config.ownerId, 'demo', 'stable');
   await assert.rejects(lark.notify('group', 'demo', 'stable'));
+  await assert.rejects(lark.notify(config.ownerId, '<at id="all">x</at>', 'stable'));
+  await assert.rejects(lark.notify(config.ownerId, 'demo', ''));
+  await assert.rejects(lark.notify(config.ownerId,
+    'post:v1:{"zh_cn":{"title":"x","content":[[{"tag":"img","image_key":"img_bad"}]]}}', 'stable'));
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[1].slice(0, 6), ['im', '+messages-send', '--as', 'bot', '--user-id', config.ownerId]);
-  assert.deepEqual(calls[1].slice(-4), ['--idempotency-key', 'stable', '--profile', 'test']);
+  assert.deepEqual(calls[1].args, ['api', 'POST', '/open-apis/im/v1/messages', '--as', 'bot',
+    '--params', '{"receive_id_type":"open_id"}', '--data', '-', '--profile', 'test']);
+  assert.deepEqual(calls[1].body, { msg_type: 'text', content: '{"text":"demo"}', receive_id: config.ownerId, uuid: 'stable' });
+});
+
+test('completed delivery leaves only hashes, never a recoverable queued reply in SQLite or its journal', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'retention-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'notify.sqlite');
+  const store = openNotifications(file, config);
+  t.after(() => store.close());
+  const text = 'unique-private-test-body'.repeat(1000);
+  store.commit({ when: 100, data: [] }, [{ digest: 'test', text }]);
+  const [item] = store.pending();
+  assert.equal(item.body, text);
+  store.record(item.token, true);
+  assert.ok(store.seen('test'));
+  assert.deepEqual(store.pending(), []);
+  for (const path of [file, file + '-journal']) {
+    if (existsSync(path)) assert.equal(readFileSync(path).includes('unique-private-test-body'), false);
+  }
 });

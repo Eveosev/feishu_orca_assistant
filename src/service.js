@@ -44,15 +44,25 @@ export function service(api, plans, policy = {}) {
   async function project(scope, id) {
     return unique(await list(), w => projectKey(scope, w) === id);
   }
-  async function chat(scope, w, id) {
-    return unique(await api.chats(w), c => sessionKey(scope, w, c) === id);
+  async function chat(scope, w, id, quotedCompletedAt) {
+    const chats = await api.chats(w);
+    const selected = unique(chats, c => sessionKey(scope, w, c) === id);
+    if (quotedCompletedAt !== undefined) {
+      // A notice identifies a turn only to the second. Check the whole workspace, not a filtered page.
+      const match = unique(chats, c => c.agent === selected.agent && c.completedAt === quotedCompletedAt);
+      requireThat(match === selected, '引用时间与选定会话不符，请核对原提醒。');
+    }
+    return selected;
   }
   async function resolve(p) {
     const w = await project(p.scope, p.project);
     requireThat((await api.installed(w)).includes(p.agent), '此工作区没有所选 Agent。');
-    const c = p.session && await chat(p.scope, w, p.session);
+    requireThat(p.quotedCompletedAt === undefined || p.session, '引用续办需要指定原会话。');
+    const c = p.session && await chat(p.scope, w, p.session, p.quotedCompletedAt);
     if (c) requireThat(c.agent === p.agent && c.state === 'done', '会话忙碌、需要人工处理或 Agent 不符。');
-    return { w, c };
+    // Bind quoted turns without changing existing fingerprints for ordinary handoffs.
+    const revision = p.quotedCompletedAt === undefined ? c?.updatedAt : [c.updatedAt, p.quotedCompletedAt];
+    return { w, c, revision };
   }
   return {
     async projects(p) {
@@ -67,14 +77,15 @@ export function service(api, plans, policy = {}) {
       })), p) };
     },
     async prepare(p) {
-      const { w, c } = await resolve(p);
-      return { ...plans.prepare({ ...p, revision: c?.updatedAt }), workspace: info(w), agent: p.agent,
+      const { w, c, revision } = await resolve(p);
+      return { ...plans.prepare({ ...p, revision }), workspace: info(w), agent: p.agent,
+        ...(p.quotedCompletedAt !== undefined && { quotedCompletedAt: p.quotedCompletedAt }),
         mode: c ? 'resume' : 'worker', title: c ? label(c.title) : undefined, task: p.task,
         instruction: '向同一私聊主人展示项目、分支、会话或新任务、Agent 和完整任务，等待明确确认。尚未派发。' };
     },
     async claim(p) {
-      const { w, c } = await resolve(p);
-      plans.claim({ ...p, revision: c?.updatedAt });
+      const { w, c, revision } = await resolve(p);
+      plans.claim({ ...p, revision });
       const body = marker(p.ticket) + '\n' + p.task;
       const common = ['--environment', 'local', '--json'];
       const native = c ? {
