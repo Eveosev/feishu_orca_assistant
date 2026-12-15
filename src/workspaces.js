@@ -3,12 +3,24 @@ import { completedTurn, completionTime, key } from './state.js';
 
 export function workspaceFromRow(row) {
   const completions = new Map();
+  const bySecond = new Map();
   for (const agent of row.agents ?? []) {
     const id = bareSessionId(agent.orcaSessionId);
     if (!id) continue;
     // An ID visible in two panes is ambiguous. Keep no text from worktree ps.
-    const unique = !completions.has(id) && !agent.parentPaneKey && completedTurn(agent);
-    completions.set(id, unique ? agent.stateStartedAt : undefined);
+    const duplicate = completions.has(id);
+    completions.set(id, undefined);
+    if (agent.parentPaneKey || !agent.agentType || !completedTurn(agent)) continue;
+    // Terminals can emit the same footer as Chats but disappear from agent list
+    // after filtering for resumable targets. Reject collisions before filtering.
+    const completedAt = completionTime(agent.stateStartedAt);
+    const footer = agent.agentType + ' · ' + completedAt;
+    if (bySecond.has(footer)) {
+      completions.set(bySecond.get(footer), undefined);
+    } else {
+      bySecond.set(footer, id);
+      if (!duplicate) completions.set(id, { agent: agent.agentType, completedAt });
+    }
   }
   return {
     id: row.worktreeId, selector: row.address?.worktree,
@@ -35,7 +47,7 @@ function identifier(value) {
   return value;
 }
 
-function bareSessionId(value) {
+export function bareSessionId(value) {
   return typeof value === 'string' ? value.replace(/^orca_session_id:/, '') : value;
 }
 
@@ -99,11 +111,11 @@ export function createWorkspaces(command) {
           && !workspace.workers?.includes(bareSessionId(row.orcaSessionId)))
         .map(row => {
           const id = sessionId(row.orcaSessionId);
-          const time = workspace.completions?.get(id);
+          const turn = workspace.completions?.get(id);
           return {
             id, title: row.title || row.agent, agent: row.agent,
             updatedAt: row.updatedAt, state: row.state ?? 'unknown',
-            ...(row.state === 'done' && time !== undefined ? { completedAt: completionTime(time) } : {}),
+            ...(row.state === 'done' && turn && turn.agent === row.agent ? { completedAt: turn.completedAt } : {}),
           };
         });
     },
@@ -130,10 +142,12 @@ export function createWorkspaces(command) {
       return normalizeSession(result);
     },
 
-    async read(id) {
+    async read(id, { completion = false } = {}) {
       const target = sessionId(id);
-      const result = await command(['agent', 'read', 'orca_session_id:' + target, '--limit', '100']);
-      if (result.kind !== 'chat' || sessionId(result.orcaSessionId) !== target || !Array.isArray(result.entries))
+      const result = await command(['agent', 'read', 'orca_session_id:' + target, '--limit', '100'],
+        completion ? { timeout: 5000 } : {});
+      const transcript = completion && result.kind === 'terminal' && result.source === 'transcript';
+      if ((!transcript && result.kind !== 'chat') || sessionId(result.orcaSessionId) !== target || !Array.isArray(result.entries))
         throw new Error('Orca 会话记录不匹配。');
       return normalizeSession(result);
     },

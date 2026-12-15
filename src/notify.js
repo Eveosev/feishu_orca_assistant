@@ -16,7 +16,7 @@ async function main() {
   const { workspaces } = createOrca({ signal });
   await verifyRecipient(lark, config);
   if (!await lark.checkNotify(config.ownerId)) throw new Error('notify unavailable');
-  console.log('飞书身份与机器人私聊发送预检通过。');
+  console.log('飞书身份与机器人私聊富文本载荷预检通过。');
   if (process.argv.includes('--check')) {
     const rows = await workspaces.observedRows();
     console.log('可读取 ' + rows.length + ' 个本机工作区。本次预检不发送消息。');
@@ -24,12 +24,13 @@ async function main() {
   }
   const store = openNotifications(join(local, 'notifications.sqlite'), config);
   try {
-    const notifier = createNotifier({ store, config, lark, workspaces: { localRows: workspaces.observedRows }, signal });
+    const notifier = createNotifier({ store, config, lark,
+      workspaces: { localRows: workspaces.observedRows, read: workspaces.read }, signal });
     let ready = false;
     while (!signal.aborted) {
       try {
         await notifier.scan();
-        if (!ready) console.log('Orca 完成提醒已就绪。每 10 秒检查本机任务和 Review，附简短摘要，仅通知本人。Ctrl+C 停止。');
+        if (!ready) console.log('Orca 完成提醒已就绪。每 10 秒检查本机任务和 Review，仅向本人转发核对过的终答。Ctrl+C 停止。');
         ready = true;
       } catch {
         if (signal.aborted) break;

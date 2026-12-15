@@ -23,6 +23,10 @@ test('stdio initializes, lists tools and rejects unexpected input before reachin
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(t => t.name), ['how_to', 'projects', 'sessions', 'prepare_task', 'claim_handoff', 'task_status']);
   for (const t of tools) assert.equal(t.inputSchema.additionalProperties, false);
+  for (const tool of tools.filter(t => ['prepare_task', 'claim_handoff'].includes(t.name))) {
+    assert.equal(tool.inputSchema.properties.quotedCompletedAt?.type, 'string');
+    assert.ok(!tool.inputSchema.required.includes('quotedCompletedAt'));
+  }
   const call = (name, args) => client.callTool({ name, arguments: args });
   assert.match((await call('how_to', {})).content[0].text, /自然语言/);
   for (const args of [{}, { scope: 'test', shell: 'ignored' }, { scope: 'test', offset: -1 }])

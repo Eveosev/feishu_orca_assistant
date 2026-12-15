@@ -94,6 +94,32 @@ test('stale or busy session, missing agent, replaced checkout and changed branch
   await assert.rejects(app.claim(p));
 });
 
+test('a quoted notice binds a unique completion at preview and claim, never a new worker', async t => {
+  const { app, intent, c, api } = await fixture(t, true);
+  const quotedCompletedAt = '2001-01-01 09:12:54';
+  const quote = { ...intent, event: 'quoted', quotedCompletedAt };
+  await assert.rejects(app.prepare({ ...quote, session: undefined }));
+  await assert.rejects(app.prepare(quote)); // Missing completion time.
+  c.completedAt = quotedCompletedAt;
+  const collision = { ...c, id: 'other-chat' };
+  api.chats = async () => [collision, c];
+  await assert.rejects(app.prepare(quote));
+  api.chats = async () => [c, { ...collision, agent: 'claude' }];
+  const plan = await app.prepare(quote);
+  assert.equal(plan.quotedCompletedAt, quotedCompletedAt);
+  const approved = { ...quote, ticket: plan.ticket, approved: true, confirmation: 'reply-quoted' };
+  await assert.rejects(app.claim({ ...approved, quotedCompletedAt: undefined }));
+  c.completedAt = '2001-01-01 09:12:55';
+  await assert.rejects(app.claim(approved));
+  await assert.rejects(app.claim({ ...approved, quotedCompletedAt: c.completedAt }));
+  c.completedAt = quotedCompletedAt;
+  api.chats = async () => [c, collision];
+  await assert.rejects(app.claim(approved));
+  api.chats = async () => [c];
+  assert.deepEqual((await app.claim(approved)).argv.slice(0, 3), ['agent', 'send', 'orca_session_id:chat']);
+  await assert.rejects(app.claim(approved));
+});
+
 test('worker progress verifies dispatch, local checkout, run, task and marker before summarizing', async t => {
   const { app, p, api, w } = await fixture(t);
   const out = await app.claim(p);
